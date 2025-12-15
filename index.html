@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- PWA Meta Tags -->
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="theme-color" content="#6D28D9">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <title>Local Seva: Hyperlocal PWA Marketplace</title>
+    
+    <!-- Tailwind CSS CDN for styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Custom scrollbar styling for a cleaner look */
+        ::-webkit-scrollbar {
+            width: 6px;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #8B5CF6; /* Purple-500 */
+            border-radius: 3px;
+        }
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f9fafb; /* Light Gray background */
+        }
+    </style>
+</head>
+<body>
+    <!-- Yeh div React app ko host karega -->
+    <div id="root">
+        <!-- Initial loading message -->
+        <div class="min-h-screen flex items-center justify-center bg-gray-50">
+            <svg class="animate-spin h-8 w-8 text-purple-600" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+            </svg>
+            <p class="text-xl text-purple-600 font-semibold ml-3">Loading Desi Gigs...</p>
+        </div>
+    </div>
+
+    <!-- React and ReactDOM CDN -->
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <!-- Main React App code (Merged from DesiGigsApp.jsx to fix loading error) -->
+    <script type="text/babel">
+        const { useState, useEffect } = React;
+        // Firebase imports ko ab React code ke andar define kiya ja raha hai
+        const { initializeApp } = await import('https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js');
+        const { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } = await import('https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js');
+        const { getFirestore, addDoc, onSnapshot, collection, query, orderBy, serverTimestamp, runTransaction } = await import('https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js');
+
+        // --- GLOBAL SETUP & CONSTANTS ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        // NOTE: Aapko 'YOUR_PROJECT_ID' ko apne Firebase Project ID se badalna hoga deployment ke time.
+        const FIREBASE_FUNCTION_URL_BASE = 'https://us-central1-YOUR_PROJECT_ID.cloudfunctions.net'; 
+
+        let app, auth, db;
+        let GIGS_COLLECTION_PATH = '';
+
+        // --- FIREBASE INITIALIZATION ---
+        const initializeFirebase = async () => {
+            if (app || !firebaseConfig) return;
+
+            try {
+                app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+                
+                // Auth check
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth); 
+                }
+                
+                // Firestore Path
+                GIGS_COLLECTION_PATH = `artifacts/${appId}/public/data/gigs`;
+                console.log("Firebase initialized. Gigs Path:", GIGS_COLLECTION_PATH);
+
+            } catch (error) {
+                console.error("Firebase initialization or sign-in failed:", error);
+            }
+        };
+
+
+        // --- UTILITY FOR CLOUD FUNCTION CALLS (With Backoff for Reliability) ---
+        const callFunctionWithRetry = async (functionName, data, retries = 3) => {
+            const url = `${FIREBASE_FUNCTION_URL_BASE}/${functionName}`;
+            let lastError = null;
+
+            for (let i = 0; i < retries; i++) {
+                try {
+                    const response = await fetch(url, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ data }),
+                    });
+
+                    if (!response.ok) {
+                        // Try to parse the error message from the body
+                        const errorBody = await response.json().catch(() => ({ error: { message: `Server error: ${response.status}` } }));
+                        throw new Error(errorBody.error?.message || `HTTP error! status: ${response.status}`);
+                    }
+                    
+                    const result = await response.json();
+                    if (result.error) {
+                        throw new Error(result.error.message || 'Function returned error');
+                    }
+                    return result.result; // Cloud Functions SDK structure
+                } catch (error) {
+                    lastError = error;
+                    if (i === retries - 1) break;
+                    const delay = (1 << i) * 1000;
+                    console.warn(`Attempt ${i + 1} failed for ${functionName}. Retrying in ${delay / 1000} seconds...`);
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                }
+            }
+            throw lastError;
+        };
+
+        // --- MAIN REACT COMPONENT ---
+
+        const App = () => {
+            const [gigs, setGigs] = useState([]);
+            const [userId, setUserId] = useState(null);
+            const [isAuthReady, setIsAuthReady] = useState(false);
+            const [view, setView] = useState('list');
+            const [loading, setLoading] = useState(true);
+            const [paymentStatus, setPaymentStatus] = useState(null); 
+            const [newGig, setNewGig] = useState({
+                title: '',
+                description: '',
+                price: '',
+                category: 'Repair',
+                location: 'Local Area'
+            });
+
+            // 1. Initial Setup: Load external scripts and CSS
+            useEffect(() => {
+                // Load Razorpay Script
+                const rzpScript = document.createElement('script');
+                rzpScript.src = 'https://checkout.razorpay.com/v1/checkout.js';
+                rzpScript.async = true;
+                document.body.appendChild(rzpScript);
+                
+                // Load Font Awesome CSS (Dynamic fix for React environment)
+                const faLink = document.createElement('link');
+                faLink.rel = 'stylesheet';
+                faLink.href = 'https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css';
+                document.head.appendChild(faLink);
+
+                return () => { 
+                    document.body.removeChild(rzpScript); 
+                    if (faLink.parentNode) {
+                        document.head.removeChild(faLink);
+                    }
+                };
+            }, []);
+
+
+            // 2. FIREBASE INIT & AUTH Listener
+            useEffect(() => {
+                initializeFirebase();
+                // Ensure auth listener runs only after initializeFirebase potentially resolves
+                const unsubscribeAuth = onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        setUserId(user.uid);
+                    } else {
+                        setUserId(null);
+                    }
+                    setIsAuthReady(true);
+                    setLoading(false);
+                });
+                return () => unsubscribeAuth();
+            }, []);
+
+            // 3. GIGS Data Listener
+            useEffect(() => {
+                if (!isAuthReady || !db || !GIGS_COLLECTION_PATH) return;
+
+                const gigsRef = collection(db, GIGS_COLLECTION_PATH);
+                const q = query(gigsRef, orderBy('createdAt', 'desc'));
+
+                const unsubscribe = onSnapshot(q, (snapshot) => {
+                    const fetchedGigs = snapshot.docs.map(doc => ({
+                        id: doc.id,
+                        ...doc.data()
+                    }));
+                    setGigs(fetchedGigs);
+                }, (error) => {
+                    console.error("Error fetching gigs:", error);
+                });
+
+                return () => unsubscribe();
+            }, [isAuthReady]); 
+
+            // --- LOGIC FUNCTIONS ---
+
+            const handleInputChange = (e) => {
+                const { name, value } = e.target;
+                setNewGig(prev => ({ ...prev, [name]: value }));
+            };
+
+            const handleAddGig = async (e) => {
+                e.preventDefault();
+                if (!newGig.title || !newGig.price || !userId || newGig.price < 10) {
+                    console.error("Validation failed: Title, Price required, and price must be > 10.");
+                    return;
+                }
+
+                setLoading(true);
+                try {
+                    const gigsRef = collection(db, GIGS_COLLECTION_PATH);
+                    await addDoc(gigsRef, {
+                        ...newGig,
+                        price: parseFloat(newGig.price),
+                        userId: userId, 
+                        createdAt: serverTimestamp(),
+                        status: 'Available', 
+                    });
+                    setNewGig({ title: '', description: '', price: '', category: 'Repair', location: 'Local Area' });
+                    setView('list'); 
+                } catch (error) {
+                    console.error("Error adding document: ", error);
+                } finally {
+                    setLoading(false);
+                }
+            };
+            
+            // --- RAZORPAY PAYMENT INTEGRATION (Calling Cloud Functions) ---
+            const initiatePayment = async (gig) => {
+                if (!window.Razorpay) {
+                    setPaymentStatus({ type: 'failure', message: 'Razorpay library load nahi ho payi.' });
+                    return;
+                }
+
+                setPaymentStatus({ type: 'processing', message: '💰 Order banane ke liye server se baat kar rahe hain...' });
+                let orderData;
+
+                // 1. Call Cloud Function to Create Order
+                try {
+                    orderData = await callFunctionWithRetry('createRazorpayOrder', { 
+                        gigId: gig.id, 
+                        amount: gig.price // Amount in Rupees
+                    });
+                    
+                } catch (error) {
+                    setPaymentStatus({ type: 'failure', message: `Order creation failed: ${error.message}.` });
+                    console.error("Order Creation Error:", error);
+                    return;
+                }
+
+                setPaymentStatus({ type: 'idle' }); // Clear message, ready for modal
+
+                // 2. Open Razorpay Checkout
+                const options = {
+                    key: orderData.keyId, 
+                    amount: orderData.amount, // Amount in Paisa
+                    currency: 'INR',
+                    name: 'Local Seva Services (5% Fee)',
+                    description: gig.title,
+                    order_id: orderData.orderId,
+                    handler: async function (response) {
+                        // Payment Successful Handler
+                        setPaymentStatus({ type: 'processing', message: '✅ Payment ho gaya! Ab verification kar rahe hain...' });
+                        
+                        // 3. Call Cloud Function to Verify Payment
+                        try {
+                            await callFunctionWithRetry('verifyRazorpayPayment', {
+                                razorpay_order_id: response.razorpay_order_id,
+                                razorpay_payment_id: response.razorpay_payment_id,
+                                razorpay_signature: response.razorpay_signature,
+                            });
+                            setPaymentStatus({ type: 'success', message: '🎉 Payment Verified! Gig ab "In Progress" hai.' });
+                        } catch (error) {
+                            setPaymentStatus({ type: 'failure', message: `Verification failed: ${error.message}. Amount hold par hai.` });
+                            console.error("Verification Error:", error);
+                        }
+                    },
+                    modal: {
+                        ondismiss: () => setPaymentStatus(null) 
+                    },
+                    theme: { color: "#6D28D9" } 
+                };
+                
+                const rzp1 = new window.Razorpay(options);
+                rzp1.on('payment.failed', function (response){
+                    setPaymentStatus({ type: 'failure', message: `Payment failed: ${response.error.description}` });
+                });
+                
+                rzp1.open();
+            };
+
+
+            // --- UI COMPONENTS ---
+
+            const GigCard = ({ gig }) => {
+                // Condition to check if gig is already booked
+                const isBooked = gig.status !== 'Available';
+
+                return (
+                    <div className={`bg-white p-4 rounded-xl shadow-lg border-l-4 mb-4 transition-transform duration-200 active:scale-[0.98] ${isBooked ? 'border-gray-400 opacity-70' : 'border-purple-600'}`}>
+                        <div className="flex justify-between items-start">
+                            <div>
+                                <h3 className={`text-xl font-bold ${isBooked ? 'text-gray-500 line-through' : 'text-gray-900'}`}>{gig.title}</h3>
+                                <p className="text-sm text-gray-500 mt-0.5 flex items-center">
+                                    <i className="fas fa-map-marker-alt text-purple-400 mr-1"></i> {gig.location} | {gig.category}
+                                </p>
+                            </div>
+                            <div className="text-right">
+                                <p className={`text-2xl font-extrabold ${isBooked ? 'text-gray-500' : 'text-green-600'}`}>₹{gig.price}</p>
+                                <span className="text-xs text-red-500 block -mt-1">5% Fee</span>
+                            </div>
+                        </div>
+                        
+                        <p className="text-gray-600 text-sm mt-3 line-clamp-2">{gig.description || 'Koi khaas description nahi diya gaya hai.'}</p>
+                        
+                        <div className="mt-4 flex justify-between items-center">
+                            {gig.userId !== userId ? (
+                                isBooked ? (
+                                    <span className="text-sm font-semibold text-orange-600 bg-orange-100 px-3 py-1 rounded-full flex items-center">
+                                        <i className="fas fa-hourglass-half mr-2"></i> In Progress
+                                    </span>
+                                ) : (
+                                    <button 
+                                        onClick={() => initiatePayment(gig)} 
+                                        className="bg-purple-600 text-white px-4 py-2 text-sm font-medium rounded-xl hover:bg-purple-700 shadow-lg flex items-center transition-colors disabled:opacity-50"
+                                        disabled={paymentStatus?.type === 'processing'}
+                                    >
+                                        <i className="fas fa-handshake mr-2"></i> Deal Lock Karein
+                                    </button>
+                                )
+                            ) : (
+                                <span className="text-xs text-blue-500 font-semibold bg-blue-50 px-2 py-1 rounded-full">आपका पोस्ट</span>
+                            )}
+                            <div className="text-xs text-gray-400">
+                                ID: <span className="font-mono text-xs">{gig.userId.substring(0, 8)}...</span>
+                            </div>
+                        </div>
+                    </div>
+                );
+            };
+            
+            // --- RENDER LOGIC ---
+
+            if (loading && !isAuthReady) {
+                return null; // Index.html mein loading screen hai
+            }
+
+            const renderContent = () => {
+                if (view === 'add') {
+                    return (
+                        <form onSubmit={handleAddGig} className="bg-white p-6 rounded-2xl shadow-xl w-full">
+                            <h2 className="text-2xl font-bold text-gray-800 mb-6">नया काम पोस्ट करें</h2>
+                            <div className="space-y-4">
+                                <div className="p-3 bg-red-50 text-red-700 rounded-lg text-sm mb-4">
+                                    <i className="fas fa-exclamation-triangle mr-2"></i> Service post karte hi yeh sabhi ko dikhegi.
+                                </div>
+
+                                <div>
+                                    <label className="block text-sm font-medium text-gray-700">Title (e.g. AC Repair Service)</label>
+                                    <input type="text" name="title" value={newGig.title} onChange={handleInputChange} required className="mt-1 block w-full rounded-lg border-gray-300 shadow-sm p-3 border focus:border-purple-500 focus:ring-purple-500" placeholder="AC Repair, Data Entry, Assignment Help"/>
+                                </div>
+                                
+                                <div>
+                                    <label className="block text-sm font-medium text-gray-700">Budget (₹)</label>
+                                    <input type="number" name="price" value={newGig.price} onChange={handleInputChange} required className="mt-1 block w-full rounded-lg border-gray-300 shadow-sm p-3 border focus:border-purple-500 focus:ring-purple-500" placeholder="Minimum 10"/>
+                                </div>
+                                
+                                <div>
+                                    <label className="block text-sm font-medium text-gray-700">Description</label>
+                                    <textarea name="description" value={newGig.description} onChange={handleInputChange} rows="3" className="mt-1 block w-full rounded-lg border-gray-300 shadow-sm p-3 border focus:border-purple-500 focus:ring-purple-500" placeholder="Kaam ke baare mein vistar se batayein..."></textarea>
+                                </div>
+                            </div>
+                            <button type="submit" disabled={loading} className="w-full mt-6 py-3 bg-green-500 text-white font-bold text-lg rounded-xl shadow-lg hover:bg-green-600 transition-colors disabled:opacity-50">
+                                {loading ? 'Posting...' : 'Gig Post Karein'}
+                            </button>
+                            <button type="button" onClick={() => setView('list')} className="w-full mt-2 py-2 text-gray-600 font-semibold rounded-xl hover:text-gray-900 transition-colors">Vapas Listing Par Jayein</button>
+                        </form>
+                    );
+                }
+
+                // List View
+                return (
+                    <div className="pb-20">
+                        {paymentStatus && paymentStatus.type !== 'idle' && (
+                            <div className={`p-3 mb-4 rounded-xl font-bold transition-all ${paymentStatus.type === 'success' ? 'bg-green-100 text-green-700' : paymentStatus.type === 'failure' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700'}`}>
+                                <i className={`mr-2 fas ${paymentStatus.type === 'success' ? 'fa-check-circle' : paymentStatus.type === 'failure' ? 'fa-times-circle' : 'fa-spinner fa-spin'}`}></i>
+                                {paymentStatus.message}
+                                {paymentStatus.type !== 'processing' && (
+                                    <button onClick={() => setPaymentStatus(null)} className="float-right text-xs underline mt-1 font-normal">X Band Karein</button>
+                                )}
+                            </div>
+                        )}
+                        
+                        <h2 className="text-xl font-bold text-gray-800 mb-4 flex justify-between items-center">
+                            Local Gigs ({gigs.length})
+                            <span className="text-sm font-normal text-purple-500 cursor-pointer hover:underline">Filter <i className="fas fa-sliders-h ml-1"></i></span>
+                        </h2>
+                        {gigs.length === 0 ? (
+                            <p className="text-gray-500 text-center py-10 bg-white rounded-xl shadow-inner">Abhi koi kaam nahi hai. Post Gig tab se shuru karein.</p>
+                        ) : (
+                            gigs.map(gig => <GigCard key={gig.id} gig={gig} />)
+                        )}
+                    </div>
+                );
+            };
+
+
+            return (
+                <div className="min-h-screen bg-gray-50 font-sans">
+                    {/* Header / Navigation */}
+                    <header className="bg-white shadow-lg sticky top-0 z-10">
+                        <div className="max-w-md mx-auto p-4 flex justify-between items-center">
+                            <h1 className="text-2xl font-extrabold text-purple-800">
+                                Local Seva <span className="text-xs font-medium text-gray-400">PWA</span>
+                            </h1>
+                            <div className="text-xs text-gray-500 border border-gray-200 p-2 rounded-lg">
+                                You: <span className="font-mono text-purple-600 font-bold">{userId?.substring(0, 8) || '...'}</span>
+                            </div>
+                        </div>
+                        
+                        {/* Main Tabs/Controls */}
+                        <div className="max-w-md mx-auto flex p-2 border-t border-gray-100 bg-gray-50">
+                            <button 
+                                onClick={() => setView('list')}
+                                className={`flex-1 py-2 text-center text-sm font-bold rounded-lg transition-all ${view === 'list' ? 'bg-purple-600 text-white shadow-lg' : 'text-gray-600 hover:bg-gray-200'}`}
+                            >
+                                <i className="fas fa-clipboard-list mr-2"></i> Listing
+                            </button>
+                            <button 
+                                onClick={() => setView('add')}
+                                className={`flex-1 py-2 text-center text-sm font-bold rounded-lg transition-all ${view === 'add' ? 'bg-green-600 text-white shadow-lg' : 'text-gray-600 hover:bg-gray-200'}`}
+                            >
+                                <i className="fas fa-pencil-alt mr-2"></i> Post Gig
+                            </button>
+                        </div>
+                    </header>
+
+                    {/* Main Content Area */}
+                    <main className="max-w-md mx-auto p-4">
+                        {renderContent()}
+                    </main>
+                    
+                    {/* Footer */}
+                    <footer className="fixed bottom-0 left-0 right-0 bg-purple-900 text-white text-center p-3 text-xs shadow-inner">
+                        <p className="font-medium">
+                            <i className="fas fa-bolt mr-1"></i> Quick PWA Launch on gdz.services
+                        </p>
+                    </footer>
+                </div>
+            );
+        };
+
+        // ReactDOM.createRoot is used for modern React rendering
+        const container = document.getElementById('root');
+        if (container) {
+            const root = ReactDOM.createRoot(container);
+            root.render(<App />);
+        }
+    </script>
+</body>
+</html>
